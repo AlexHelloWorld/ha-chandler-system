@@ -8,8 +8,8 @@ from typing import Any
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_ADDRESS, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_ADDRESS, EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
@@ -67,6 +67,9 @@ MAX_BACKOFF_INTERVAL = 900  # 15 minutes
 AUTO_CLOCK_SYNC_COOLDOWN = 3600.0  # 1 hour
 # Minimum drift threshold when the valve omits seconds ("ds") from its dump.
 NO_SECONDS_MIN_DRIFT = 90
+# Clock jumps at or above this threshold suggest a full valve board reboot and
+# are logged at WARNING so they remain visible under default HA log settings.
+CLOCK_REBOOT_WARNING_DRIFT = 600  # 10 minutes
 
 
 class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
@@ -100,6 +103,7 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
         self._clock_sync_threshold = clock_sync_threshold
 
         self._client: ChandlerClient | None = None
+        self._closing = False
         self._consecutive_failures = 0
         self._last_clock_sync_monotonic: float = 0.0
         self._last_device_meta: tuple[str | None, ...] | None = None
@@ -195,15 +199,42 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
 
         self._last_clock_sync_monotonic = now_mono
         payload = clock_payload()
-        _LOGGER.info(
-            "Valve clock drifted by %+ds (threshold %ds); syncing to %02d:%02d:%02d",
-            drift,
-            effective_threshold,
-            payload["dh"],
-            payload["dm"],
-            payload["ds"],
-        )
+        if abs(drift) >= CLOCK_REBOOT_WARNING_DRIFT:
+            _LOGGER.warning(
+                "Valve clock jumped by %+ds (possible valve board reboot); "
+                "syncing to %02d:%02d:%02d",
+                drift,
+                payload["dh"],
+                payload["dm"],
+                payload["ds"],
+            )
+        else:
+            _LOGGER.info(
+                "Valve clock drifted by %+ds (threshold %ds); "
+                "syncing to %02d:%02d:%02d",
+                drift,
+                effective_threshold,
+                payload["dh"],
+                payload["dm"],
+                payload["ds"],
+            )
         return payload
+
+    def _warn_on_counter_rollback(self, data: DeviceData) -> None:
+        """Log a warning if lifetime total gallons steps backward (board reboot)."""
+        prev = self.data
+        if prev is None:
+            return
+        prev_total = prev.total_gallons_value
+        new_total = data.total_gallons_value
+        if prev_total is not None and new_total is not None and new_total < prev_total:
+            _LOGGER.warning(
+                "Total gallons rolled back from %.2f to %.2f (-%.2f gal) — "
+                "valve board likely rebooted to its last EEPROM checkpoint",
+                prev_total,
+                new_total,
+                prev_total - new_total,
+            )
 
     def _update_device_registry(self, data: DeviceData) -> None:
         """Populate HA device metadata (firmware, serial, model, series)."""
@@ -237,6 +268,10 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
 
     async def _async_update_data(self) -> DeviceData:
         """Perform one bounded short-lived BLE poll and return fresh data."""
+        if self._closing:
+            if self.data is not None:
+                return self.data
+            raise UpdateFailed("Integration is shutting down")
         try:
             ble_device = self._get_ble_device()
             client = self._ensure_client(ble_device)
@@ -280,6 +315,7 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
                 return self.data
             raise UpdateFailed(f"Unexpected error polling device: {err}") from err
 
+        self._warn_on_counter_rollback(data)
         self._consecutive_failures = 0
         self._apply_next_poll_interval(data)
         self._update_device_registry(data)
@@ -292,6 +328,8 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
         call means the command was delivered, not necessarily that anything
         changed.
         """
+        if self._closing:
+            raise HomeAssistantError("Integration is shutting down")
         try:
             ble_device = self._get_ble_device()
             client = self._ensure_client(ble_device)
@@ -319,10 +357,15 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
         await self.async_request_refresh()
 
     async def async_disconnect(self) -> None:
-        """Release any active BLE session cleanly."""
-        if self._client is not None:
-            await self._client.disconnect()
-            self._client = None
+        """Stop future polls and release any active BLE session cleanly."""
+        self._closing = True
+        client = self._client
+        if client is not None:
+            try:
+                await client.disconnect()
+            finally:
+                if self._client is client:
+                    self._client = None
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -364,6 +407,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         clock_sync_threshold=int(
             options.get(CONF_CLOCK_SYNC_THRESHOLD, DEFAULT_CLOCK_SYNC_THRESHOLD)
         ),
+    )
+
+    async def _async_handle_stop(_event: Event) -> None:
+        """Release any active BLE session with 'R' before HA tears down proxies."""
+        await coordinator.async_disconnect()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_handle_stop)
     )
 
     await coordinator.async_config_entry_first_refresh()

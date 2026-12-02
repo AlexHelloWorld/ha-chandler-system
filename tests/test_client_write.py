@@ -130,6 +130,9 @@ def fast_timeouts(monkeypatch):
         "custom_components.chandler_system.client.DEVICE_RESET_MIN_DELAY", 0.0
     )
     monkeypatch.setattr(
+        "custom_components.chandler_system.client.AUTH_POST_NOTIFY_DELAY", 0.0
+    )
+    monkeypatch.setattr(
         "custom_components.chandler_system.client.AUTH_INITIAL_DATA_WAIT", 0.01
     )
     monkeypatch.setattr(

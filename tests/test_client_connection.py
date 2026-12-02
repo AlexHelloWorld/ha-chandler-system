@@ -152,6 +152,15 @@ def fast_timeouts(monkeypatch):
         "custom_components.chandler_system.client.AUTH_INITIAL_DATA_MAX_WAIT", 0.08
     )
     monkeypatch.setattr(
+        "custom_components.chandler_system.client.AUTH_POST_NOTIFY_DELAY", 0.0
+    )
+    monkeypatch.setattr(
+        "custom_components.chandler_system.client.AUTH_REQUEST_RETRY_INTERVAL", 0.02
+    )
+    monkeypatch.setattr(
+        "custom_components.chandler_system.client.AUTH_SILENT_REQUEST_RETRY", 0.5
+    )
+    monkeypatch.setattr(
         "custom_components.chandler_system.client.AUTH_TOKEN_RETRY_INTERVAL", 0.02
     )
     monkeypatch.setattr(
@@ -299,7 +308,7 @@ async def test_close_session_disconnects_even_if_stop_notify_fails(client):
     client._client = ble
     client._state = ConnectionState.CONNECTED
 
-    await client._close_session(graceful=True)
+    await client._close_session(graceful=False)
 
     assert ble.disconnect_calls == 1
     assert not ble.is_connected
@@ -645,3 +654,265 @@ async def test_auth_token_is_redacted_in_debug_logs(client, caplog):
 
     assert token_hex not in caplog.text.lower()
     assert "Sending: <REDACTED>" in caplog.text
+
+
+async def test_auth_retries_dropped_0xea_on_marco_after_initial_burst(client):
+    """If the first 0xEA gets no 0xCC ACK and MARCOs arrive, 0xEA is retried."""
+    created = []
+    bg_tasks = []
+
+    class DropFirstAuthReqClient(FakeBleakClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.auth_req_count = 0
+
+        async def write_gatt_char(self, char, data, response=False):
+            raw = bytes(data)
+            if raw == bytes([protocol.PACKET_AUTH_REQUEST]):
+                self.written.append(raw)
+                self.auth_req_count += 1
+                if self.auth_req_count == 1:
+                    # Emit unacked 2-packet initial burst, then idle MARCOs.
+                    self._emit(framed(protocol.HEADER_FIRST_PACKET, b'{"dlf":618,'))
+                    self._emit(framed(protocol.HEADER_LAST_PACKET, b'"dlvt":1}'))
+
+                    async def send_marcos():
+                        await asyncio.sleep(0.005)
+                        self._emit(bytes([protocol.PACKET_MARCO]))
+                        await asyncio.sleep(0.025)
+                        self._emit(bytes([protocol.PACKET_MARCO]))
+
+                    bg_tasks.append(asyncio.create_task(send_marcos()))
+                    return
+                self._emit(bytes([protocol.PACKET_ACK]))
+                return
+            await super().write_gatt_char(char, data, response=response)
+
+    def make(cb):
+        ble = DropFirstAuthReqClient(
+            burst_packets=[device_packet({"dwh": 16})], disconnected_cb=cb
+        )
+        created.append(ble)
+        return ble
+
+    try:
+        with _patch_establish(make):
+            data = await client.async_poll()
+    finally:
+        for task in bg_tasks:
+            task.cancel()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    assert created[0].auth_req_count == 2
+    assert data.firmware_version == 618
+    assert data.water_hardness == 16
+
+
+async def test_auth_falls_back_to_token_when_0xcc_never_arrives(client):
+    """If 0xCC ACK is lost even on retry, MARCOs fall back to sending token."""
+    created = []
+    bg_tasks = []
+
+    class LostAckClient(FakeBleakClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.auth_req_count = 0
+
+        async def write_gatt_char(self, char, data, response=False):
+            raw = bytes(data)
+            if raw == bytes([protocol.PACKET_AUTH_REQUEST]):
+                self.written.append(raw)
+                self.auth_req_count += 1
+                if self.auth_req_count == 1:
+                    self._emit(device_packet({"dlf": 619}))
+
+                    async def keep_alive():
+                        while self.is_connected and not self._authenticated:
+                            await asyncio.sleep(0.012)
+                            if self.is_connected and not self._authenticated:
+                                self._emit(bytes([protocol.PACKET_MARCO]))
+
+                    bg_tasks.append(asyncio.create_task(keep_alive()))
+                return
+            await super().write_gatt_char(char, data, response=response)
+
+    def make(cb):
+        ble = LostAckClient(
+            burst_packets=[device_packet({"dwh": 14})], disconnected_cb=cb
+        )
+        created.append(ble)
+        return ble
+
+    try:
+        with _patch_establish(make):
+            data = await client.async_poll()
+    finally:
+        for task in bg_tasks:
+            task.cancel()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    assert created[0].auth_req_count == 2
+    assert data.firmware_version == 619
+    assert data.water_hardness == 14
+
+
+async def test_auth_silent_retry_recovers_dropped_0xea(client, monkeypatch):
+    """Complete silence after initial 0xEA triggers one retry before timeout."""
+    monkeypatch.setattr(
+        "custom_components.chandler_system.client.AUTH_SILENT_REQUEST_RETRY", 0.02
+    )
+    monkeypatch.setattr(
+        "custom_components.chandler_system.client.AUTH_REPLY_TIMEOUT", 0.3
+    )
+    created = []
+
+    class SilentOnceClient(FakeBleakClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.auth_req_count = 0
+
+        async def write_gatt_char(self, char, data, response=False):
+            raw = bytes(data)
+            if raw == bytes([protocol.PACKET_AUTH_REQUEST]):
+                self.written.append(raw)
+                self.auth_req_count += 1
+                if self.auth_req_count == 1:
+                    return
+                self._emit(bytes([protocol.PACKET_ACK]))
+                return
+            await super().write_gatt_char(char, data, response=response)
+
+    def make(cb):
+        ble = SilentOnceClient(
+            burst_packets=[device_packet({"dwh": 19})], disconnected_cb=cb
+        )
+        created.append(ble)
+        return ble
+
+    with _patch_establish(make):
+        data = await client.async_poll()
+
+    assert created[0].auth_req_count == 2
+    assert data.water_hardness == 19
+
+
+async def test_open_session_sends_reset_on_unexpected_error(client):
+    """An unexpected GATT error while connected still releases with 'R'."""
+    created = []
+
+    class FailNotifyClient(FakeBleakClient):
+        async def start_notify(self, _char, _callback):
+            raise RuntimeError("transient CCCD failure")
+
+    def make(cb):
+        ble = FailNotifyClient(disconnected_cb=cb)
+        created.append(ble)
+        return ble
+
+    with _patch_establish(make):
+        with pytest.raises(ChandlerConnectionError, match="Failed to connect"):
+            await client.async_poll()
+
+    assert bytes([protocol.PACKET_DEVICE_RESET]) in created[0].written
+    assert client.state is ConnectionState.DISCONNECTED
+
+
+async def test_open_session_sends_reset_on_cancellation(client):
+    """Cancelling an in-flight handshake still sends 'R' before exiting."""
+    created = []
+    entered_auth = asyncio.Event()
+
+    class HangingAuthClient(FakeBleakClient):
+        async def write_gatt_char(self, char, data, response=False):
+            raw = bytes(data)
+            if raw == bytes([protocol.PACKET_AUTH_REQUEST]):
+                self.written.append(raw)
+                entered_auth.set()
+                return
+            await super().write_gatt_char(char, data, response=response)
+
+    def make(cb):
+        ble = HangingAuthClient(disconnected_cb=cb)
+        created.append(ble)
+        return ble
+
+    with _patch_establish(make):
+        task = asyncio.create_task(client.async_poll())
+        await entered_auth.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert bytes([protocol.PACKET_DEVICE_RESET]) in created[0].written
+    assert client.state is ConnectionState.DISCONNECTED
+
+
+async def test_disconnect_aborts_inflight_poll_and_sends_reset(client):
+    """disconnect() wakes an active poll immediately and closes cleanly with 'R'."""
+    created = []
+    entered_auth = asyncio.Event()
+
+    class HangingAuthClient(FakeBleakClient):
+        async def write_gatt_char(self, char, data, response=False):
+            raw = bytes(data)
+            if raw == bytes([protocol.PACKET_AUTH_REQUEST]):
+                self.written.append(raw)
+                entered_auth.set()
+                return
+            await super().write_gatt_char(char, data, response=response)
+
+    def make(cb):
+        ble = HangingAuthClient(disconnected_cb=cb)
+        created.append(ble)
+        return ble
+
+    loop = asyncio.get_running_loop()
+    with _patch_establish(make):
+        poll_task = asyncio.create_task(client.async_poll())
+        await entered_auth.wait()
+        t0 = loop.time()
+        await client.disconnect()
+        assert loop.time() - t0 < 0.5
+        with pytest.raises(asyncio.CancelledError):
+            await poll_task
+
+    assert bytes([protocol.PACKET_DEVICE_RESET]) in created[0].written
+    assert client.state is ConnectionState.DISCONNECTED
+
+
+async def test_close_session_skips_stop_notify_after_successful_reset(client):
+    """Skip CCCD stop_notify after 'R' succeeds, but still run it ungracefully."""
+    graceful_ble = FakeBleakClient(disconnect_on_reset=False)
+    client._client = graceful_ble
+    client._state = ConnectionState.CONNECTED
+    await client._close_session(graceful=True)
+    assert graceful_ble.stop_notify_calls == 0
+    assert graceful_ble.disconnect_calls == 1
+
+    ungraceful_ble = FakeBleakClient(disconnect_on_reset=False)
+    client._client = ungraceful_ble
+    client._state = ConnectionState.CONNECTED
+    await client._close_session(graceful=False)
+    assert ungraceful_ble.stop_notify_calls == 1
+    assert ungraceful_ble.disconnect_calls == 1
+
+
+async def test_establish_connection_uses_service_cache_and_single_attempt(client):
+    """establish_connection uses BleakClientWithServiceCache and max_attempts=1."""
+    from bleak_retry_connector import BleakClientWithServiceCache
+
+    seen = {}
+
+    async def capture_establish(cls, _dev, _addr, disconnected_callback=None, **kw):
+        seen["cls"] = cls
+        seen["max_attempts"] = kw.get("max_attempts")
+        return FakeBleakClient(disconnected_cb=disconnected_callback)
+
+    with patch(
+        "custom_components.chandler_system.client.establish_connection",
+        side_effect=capture_establish,
+    ):
+        await client.async_poll()
+
+    assert seen["cls"] is BleakClientWithServiceCache
+    assert seen["max_attempts"] == 1

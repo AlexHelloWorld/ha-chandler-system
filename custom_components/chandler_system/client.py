@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
-from bleak_retry_connector import establish_connection
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from homeassistant.util import dt as dt_util
 
 from . import protocol
@@ -36,6 +36,14 @@ WRITE_ACK_TIMEOUT = 5.0
 AUTH_TIMEOUT = 20.0
 # How long to wait for any single reply during the handshake.
 AUTH_REPLY_TIMEOUT = 8.0
+# Brief settle delay after enabling GATT notifications before writing 0xEA.
+AUTH_POST_NOTIFY_DELAY = 0.15
+# Minimum idle interval before re-sending 0xEA on keep-alives without 0xCC ACK.
+AUTH_REQUEST_RETRY_INTERVAL = 1.5
+# Retry budget for 0xEA before falling back to sending the token on MARCOs.
+AUTH_REQUEST_MAX_ATTEMPTS = 2
+# If the link is completely silent after initial 0xEA, retry 0xEA once here.
+AUTH_SILENT_REQUEST_RETRY = 3.0
 # After the valve ACKs 0xEA, pause briefly so we receive and ACK any initial
 # unauthenticated data burst before writing the raw 16-byte auth token.
 AUTH_INITIAL_DATA_WAIT = 0.5
@@ -57,9 +65,12 @@ POLL_MAX_DRAIN_DURATION = 15.0
 POST_WRITE_QUIET_TIMEOUT = 1.0
 POST_WRITE_MAX_DURATION = 4.0
 # After sending the device-reset ('R') byte, wait for the valve itself to drop
-# the BLE link before tearing down on our side.
-DEVICE_RESET_WAIT_DISCONNECT = 0.5
+# the BLE link before tearing down on our side. Over an ESPHome BLE proxy, the
+# valve commonly takes >0.5s to process 'R' and emit its disconnect event.
+DEVICE_RESET_WAIT_DISCONNECT = 1.5
 DEVICE_RESET_MIN_DELAY = 0.15
+# Hard ceiling for shielded teardown during cancellation or HA shutdown.
+CLOSE_SESSION_TIMEOUT = 4.0
 # Minimum gap between closing one BLE session and opening the next so the
 # nRF52840 radio always finishes releasing its slot and resuming advertising.
 MIN_SESSION_GAP = 3.0
@@ -487,6 +498,7 @@ class ChandlerClient:
         self._data = DeviceData()
         self._session_lock = asyncio.Lock()
         self._disconnect_event = asyncio.Event()
+        self._abort_event = asyncio.Event()
         self._last_disconnect_monotonic: float = 0.0
 
     def set_ble_device(self, ble_device: BLEDevice) -> None:
@@ -544,7 +556,11 @@ class ChandlerClient:
         remaining = MIN_SESSION_GAP - elapsed
         if remaining > 0:
             _LOGGER.debug("Waiting %.2fs inter-session cooldown", remaining)
-            await asyncio.sleep(remaining)
+            try:
+                await asyncio.wait_for(self._abort_event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return
+            raise asyncio.CancelledError("BLE session aborted for shutdown")
 
     async def _send_packet(
         self, data: bytes | bytearray, *, redact: bool = False
@@ -559,19 +575,53 @@ class ChandlerClient:
         )
 
     async def _wait_for_response(self, timeout: float = 5.0) -> bytes:
-        """Wait for one notification packet from the active session's queue."""
-        return await asyncio.wait_for(
-            self._notification_queue.get(), timeout=timeout
-        )
+        """Wait for one notification packet, waking early on disconnect or abort."""
+        if not self._notification_queue.empty():
+            return self._notification_queue.get_nowait()
+        if self._abort_event.is_set():
+            raise asyncio.CancelledError("BLE session aborted for shutdown")
+        if self._disconnect_event.is_set():
+            raise ChandlerConnectionError("Bluetooth link closed by peer")
+
+        get_task = asyncio.create_task(self._notification_queue.get())
+        disc_task = asyncio.create_task(self._disconnect_event.wait())
+        abort_task = asyncio.create_task(self._abort_event.wait())
+        tasks = (get_task, disc_task, abort_task)
+        try:
+            done, pending = await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if get_task in done:
+                return get_task.result()
+            if abort_task in done:
+                raise asyncio.CancelledError("BLE session aborted for shutdown")
+            if disc_task in done:
+                raise ChandlerConnectionError("Bluetooth link closed by peer")
+            raise asyncio.TimeoutError
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     async def _authenticate(self, target: DeviceData) -> None:
         """Authenticate with the valve on the currently open BLE link.
 
         Follows the vendor handshake order: send ``0xEA``, wait for ``0xCC``,
         receive and ACK any initial unauthenticated data burst, then transmit
-        the raw 16-byte auth token. Because the token has no ACK and the valve
-        stays in a MARCO/POLO keep-alive loop until a valid token is accepted,
-        re-send the token on idle keep-alives if no ``as`` reply arrives.
+        the raw 16-byte auth token.
+
+        If ``0xEA`` or its ``0xCC`` ACK is lost (the valve keeps streaming its
+        initial burst and/or ``MARCO`` keep-alives with ``ack=False``), re-send
+        ``0xEA`` up to ``AUTH_REQUEST_MAX_ATTEMPTS`` times and then fall back
+        to transmitting the token on idle keep-alives. Because the raw token
+        has no ACK, also re-send it on idle keep-alives until ``as`` arrives.
 
         Raises ChandlerAuthError if the token is explicitly rejected, or
         ChandlerConnectionError on timeout or transport drop.
@@ -579,12 +629,11 @@ class ChandlerClient:
         self._state = ConnectionState.AUTHENTICATING
         target.auth_state = None
 
-        await self._send_packet(
-            protocol.build_status_packet(protocol.PACKET_AUTH_REQUEST)
-        )
-
         loop = asyncio.get_running_loop()
         deadline = loop.time() + AUTH_TIMEOUT
+        last_rx_at = loop.time()
+        auth_req_attempts = 0
+        last_auth_req_at = 0.0
         ack_received = False
         ack_at = 0.0
         initial_data_seen = False
@@ -597,14 +646,29 @@ class ChandlerClient:
         post_token_data_packets = 0
         marco_count = 0
 
+        async def _send_auth_request(reason: str) -> None:
+            nonlocal auth_req_attempts, last_auth_req_at
+            auth_req_attempts += 1
+            if auth_req_attempts > 1:
+                _LOGGER.debug(
+                    "Re-sending auth request 0xEA (attempt %d/%d, %s)",
+                    auth_req_attempts,
+                    AUTH_REQUEST_MAX_ATTEMPTS,
+                    reason,
+                )
+            await self._send_packet(
+                protocol.build_status_packet(protocol.PACKET_AUTH_REQUEST)
+            )
+            last_auth_req_at = loop.time()
+
         async def _send_auth_token(reason: str) -> None:
             nonlocal token_sent, token_attempts, last_token_sent_at
             # Clear any pre-token {"as": 1} from the initial unauthenticated dump.
             target.auth_state = None
             token_attempts += 1
-            if token_attempts > 1:
+            if token_attempts > 1 or not ack_received:
                 _LOGGER.debug(
-                    "Re-sending auth token (attempt %d/%d, %s)",
+                    "Sending auth token (attempt %d/%d, %s)",
                     token_attempts,
                     AUTH_TOKEN_MAX_ATTEMPTS,
                     reason,
@@ -615,13 +679,18 @@ class ChandlerClient:
 
         def _timeout_summary() -> str:
             return (
+                f"req_attempts={auth_req_attempts}, "
                 f"ack={ack_received}, token_attempts={token_attempts}, "
                 f"pre_pkts={pre_token_data_packets}, "
                 f"post_pkts={post_token_data_packets}, "
                 f"marcos={marco_count}, state={target.auth_state}"
             )
 
+        await _send_auth_request("initial")
+
         while True:
+            if self._abort_event.is_set():
+                raise asyncio.CancelledError("BLE session aborted for shutdown")
             if self._disconnect_event.is_set() or (
                 self._client is not None and not self._client.is_connected
             ):
@@ -638,6 +707,7 @@ class ChandlerClient:
                 )
 
             waiting_initial = ack_received and not token_sent
+            can_silent_retry = False
             if waiting_initial:
                 max_left = (ack_at + AUTH_INITIAL_DATA_MAX_WAIT) - now
                 if max_left <= 0:
@@ -660,33 +730,66 @@ class ChandlerClient:
                         continue
                     wait = min(remaining, max_left, init_left)
             else:
-                wait = min(remaining, AUTH_REPLY_TIMEOUT)
+                silence_left = (last_rx_at + AUTH_REPLY_TIMEOUT) - now
+                if silence_left <= 0:
+                    waited = now - last_rx_at
+                    raise ChandlerConnectionError(
+                        f"No reply from device during authentication "
+                        f"(waited {waited:.1f}s, {_timeout_summary()})"
+                    )
+                wait = min(remaining, silence_left)
+                can_silent_retry = (
+                    not ack_received
+                    and not token_sent
+                    and auth_req_attempts < AUTH_REQUEST_MAX_ATTEMPTS
+                    and pre_token_data_packets == 0
+                    and marco_count == 0
+                    and 0 < AUTH_SILENT_REQUEST_RETRY < AUTH_REPLY_TIMEOUT
+                )
+                if can_silent_retry:
+                    retry_left = (last_auth_req_at + AUTH_SILENT_REQUEST_RETRY) - now
+                    if retry_left <= 0:
+                        await _send_auth_request("silent retry")
+                        continue
+                    wait = min(wait, retry_left)
 
             try:
                 data = await self._wait_for_response(timeout=wait)
             except asyncio.TimeoutError as err:
-                if loop.time() >= deadline:
+                now = loop.time()
+                if now >= deadline:
                     raise ChandlerConnectionError(
                         f"Authentication timed out after {AUTH_TIMEOUT:.0f}s "
                         f"({_timeout_summary()})"
                     ) from err
                 if waiting_initial:
                     if self._data_buffer and (
-                        loop.time() < ack_at + AUTH_INITIAL_DATA_MAX_WAIT
+                        now < ack_at + AUTH_INITIAL_DATA_MAX_WAIT
                     ):
                         continue
                     await _send_auth_token("initial wait elapsed")
                     continue
-                if remaining <= AUTH_REPLY_TIMEOUT:
+                if (
+                    can_silent_retry
+                    and (now - last_auth_req_at) >= AUTH_SILENT_REQUEST_RETRY
+                    and (now - last_rx_at) < AUTH_REPLY_TIMEOUT
+                ):
+                    await _send_auth_request("silent retry")
+                    continue
+                if remaining <= AUTH_REPLY_TIMEOUT and (
+                    now - last_rx_at
+                ) < AUTH_REPLY_TIMEOUT:
                     raise ChandlerConnectionError(
                         f"Authentication timed out after {AUTH_TIMEOUT:.0f}s "
                         f"({_timeout_summary()})"
                     ) from err
+                waited = now - last_rx_at
                 raise ChandlerConnectionError(
                     f"No reply from device during authentication "
-                    f"(waited {wait:.1f}s, {_timeout_summary()})"
+                    f"(waited {waited:.1f}s, {_timeout_summary()})"
                 ) from err
 
+            last_rx_at = loop.time()
             status = protocol.classify_status(data)
             if not ack_received and status is StatusPacket.ACK:
                 ack_received = True
@@ -725,6 +828,16 @@ class ChandlerClient:
             ):
                 if ack_received and not token_sent:
                     await _send_auth_token("idle keep-alive")
+                elif not ack_received and not token_sent:
+                    last_activity = max(last_auth_req_at, last_initial_data_at)
+                    if (
+                        loop.time() - last_activity
+                        >= AUTH_REQUEST_RETRY_INTERVAL
+                    ):
+                        if auth_req_attempts < AUTH_REQUEST_MAX_ATTEMPTS:
+                            await _send_auth_request("idle keep-alive without ACK")
+                        else:
+                            await _send_auth_token("unacked keep-alive fallback")
                 elif (
                     token_sent
                     and target.auth_state in (None, 0)
@@ -1023,6 +1136,9 @@ class ChandlerClient:
             timeout = min(remaining_total, remaining_wait)
             try:
                 data = await self._wait_for_response(timeout=timeout)
+            except ChandlerConnectionError:
+                _LOGGER.debug("Link closed while draining packets")
+                return
             except asyncio.TimeoutError:
                 if not self._data_buffer:
                     return
@@ -1071,6 +1187,10 @@ class ChandlerClient:
 
                 try:
                     data = await self._wait_for_response(timeout=remaining)
+                except ChandlerConnectionError as err:
+                    raise ChandlerWriteError(
+                        f"Write abandoned because the connection dropped ({payload})"
+                    ) from err
                 except asyncio.TimeoutError as err:
                     raise ChandlerWriteError(
                         f"Timed out waiting for the device to acknowledge {payload}"
@@ -1100,7 +1220,11 @@ class ChandlerClient:
 
     async def _open_session(self, target: DeviceData) -> None:
         """Connect, subscribe, and authenticate for one short-lived session."""
+        if self._abort_event.is_set():
+            raise asyncio.CancelledError("BLE session aborted for shutdown")
         await self._respect_session_gap()
+        if self._abort_event.is_set():
+            raise asyncio.CancelledError("BLE session aborted for shutdown")
         self._state = ConnectionState.CONNECTING
         self._reset_session_state()
 
@@ -1111,38 +1235,50 @@ class ChandlerClient:
         )
         try:
             self._client = await establish_connection(
-                BleakClient,
+                BleakClientWithServiceCache,
                 self._ble_device,
                 self._ble_device.address,
                 disconnected_callback=self._on_disconnected,
-                max_attempts=2,
+                max_attempts=1,
             )
+            if self._abort_event.is_set():
+                raise asyncio.CancelledError("BLE session aborted for shutdown")
             await self._client.start_notify(
                 CHAR_UUID_READ,
                 self._make_notification_callback(self._notification_queue),
             )
+            if AUTH_POST_NOTIFY_DELAY > 0:
+                await asyncio.sleep(AUTH_POST_NOTIFY_DELAY)
+            if self._abort_event.is_set():
+                raise asyncio.CancelledError("BLE session aborted for shutdown")
             await self._authenticate(target)
 
             if self._disconnect_event.is_set() or not self._client.is_connected:
                 raise ChandlerConnectionError("Link dropped during handshake")
         except (ChandlerAuthError, ChandlerConnectionError):
-            await self._close_session(graceful=True)
+            await self._close_session_shielded(graceful=True)
             raise
         except Exception as err:
-            await self._close_session(graceful=False)
+            await self._close_session_shielded(graceful=True)
             raise ChandlerConnectionError(
                 f"Failed to connect to {self._ble_device.address}: {err}"
             ) from err
+        except BaseException:
+            await self._close_session_shielded(graceful=True)
+            raise
 
-    async def _send_device_reset(self) -> None:
-        """Send 'R' so the valve gracefully releases its BLE slot."""
+    async def _send_device_reset(self) -> bool:
+        """Send 'R' so the valve gracefully releases its BLE slot.
+
+        Returns True when the 'R' write succeeded.
+        """
         try:
             await self._send_packet(
                 protocol.build_status_packet(protocol.PACKET_DEVICE_RESET)
             )
         except Exception as err:
             _LOGGER.debug("Device reset command failed: %s", err)
-            return
+            return False
 
         loop = asyncio.get_running_loop()
         sent_at = loop.time()
@@ -1158,6 +1294,7 @@ class ChandlerClient:
         elapsed = loop.time() - sent_at
         if elapsed < DEVICE_RESET_MIN_DELAY:
             await asyncio.sleep(DEVICE_RESET_MIN_DELAY - elapsed)
+        return True
 
     async def _close_session(self, *, graceful: bool = True) -> None:
         """Always release the BLE link cleanly and record cooldown timestamp."""
@@ -1165,18 +1302,22 @@ class ChandlerClient:
         had_client = client is not None
         try:
             if client is not None and client.is_connected:
+                reset_sent = False
                 if graceful:
-                    await self._send_device_reset()
+                    reset_sent = await self._send_device_reset()
 
                 # Detach reference before disconnecting so Bleak's callback
                 # does not treat our intentional close as an unexpected drop.
                 self._client = None
 
                 if client.is_connected:
-                    try:
-                        await client.stop_notify(CHAR_UUID_READ)
-                    except Exception as err:
-                        _LOGGER.debug("Error unsubscribing: %s", err)
+                    # Skip CCCD unsubscribe after a successful 'R' so we don't
+                    # write into the valve's disconnect/reset handler.
+                    if not reset_sent:
+                        try:
+                            await client.stop_notify(CHAR_UUID_READ)
+                        except Exception as err:
+                            _LOGGER.debug("Error unsubscribing: %s", err)
                     try:
                         await client.disconnect()
                     except Exception as err:
@@ -1187,6 +1328,29 @@ class ChandlerClient:
             self._data_buffer.clear()
             if had_client:
                 self._last_disconnect_monotonic = asyncio.get_running_loop().time()
+
+    async def _close_session_shielded(self, *, graceful: bool = True) -> None:
+        """Close the active BLE session even if the caller task is cancelled."""
+        close_task = asyncio.ensure_future(self._close_session(graceful=graceful))
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(close_task), timeout=CLOSE_SESSION_TIMEOUT
+            )
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(close_task, timeout=CLOSE_SESSION_TIMEOUT)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                if not close_task.done():
+                    close_task.cancel()
+                    await asyncio.gather(close_task, return_exceptions=True)
+            raise
+        except asyncio.TimeoutError:
+            _LOGGER.debug(
+                "Timed out closing BLE session after %.1fs", CLOSE_SESSION_TIMEOUT
+            )
+            if not close_task.done():
+                close_task.cancel()
+                await asyncio.gather(close_task, return_exceptions=True)
 
     def _preserve_identity_fields(self, snapshot: DeviceData) -> None:
         """Carry forward static Device List fields if omitted from a poll."""
@@ -1247,7 +1411,7 @@ class ChandlerClient:
                                 "Post-poll write %s failed: %s", payload, err
                             )
             finally:
-                await self._close_session(graceful=True)
+                await self._close_session_shielded(graceful=True)
 
             self._data = snapshot
             if self._data_callback:
@@ -1293,7 +1457,7 @@ class ChandlerClient:
                     wait_for_first=False,
                 )
             finally:
-                await self._close_session(graceful=True)
+                await self._close_session_shielded(graceful=True)
 
             self._data = snapshot
             if self._data_callback:
@@ -1301,6 +1465,10 @@ class ChandlerClient:
             return snapshot
 
     async def disconnect(self) -> None:
-        """Release any active BLE session cleanly (called on unload)."""
-        async with self._session_lock:
-            await self._close_session(graceful=True)
+        """Abort any active poll and release the BLE session cleanly."""
+        self._abort_event.set()
+        try:
+            async with self._session_lock:
+                await self._close_session_shielded(graceful=True)
+        finally:
+            self._abort_event.clear()

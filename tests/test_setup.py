@@ -87,6 +87,7 @@ class FakeClient:
     def __init__(self, ble_device, auth_token, data_callback=None):
         self.writes: list[dict] = []
         self.poll_calls = 0
+        self.disconnect_calls = 0
         self.data = _sample_data()
         FakeClient.instances.append(self)
 
@@ -113,7 +114,7 @@ class FakeClient:
         return self.data
 
     async def disconnect(self):
-        pass
+        self.disconnect_calls += 1
 
 
 @pytest.fixture
@@ -404,3 +405,45 @@ async def test_unload_cleans_up_services(hass: HomeAssistant, setup_integration)
     assert not hass.services.has_service(DOMAIN, "start_regeneration")
     assert not hass.services.has_service(DOMAIN, "set_cycle_position_times")
     assert const.DOMAIN == DOMAIN
+
+
+async def test_homeassistant_stop_disconnects_and_blocks_new_polls(
+    hass: HomeAssistant, setup_integration
+):
+    """HA stop fires clean BLE disconnect and prevents starting new polls."""
+    from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+
+    fake = FakeClient.instances[0]
+    polls_before = fake.poll_calls
+    coordinator = hass.data[DOMAIN][setup_integration.entry_id]["coordinator"]
+
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+
+    assert fake.disconnect_calls == 1
+    assert await coordinator._async_update_data() is coordinator.data
+    assert fake.poll_calls == polls_before
+    with pytest.raises(HomeAssistantError, match="shutting down"):
+        await coordinator.async_write_keys({"dwh": 15})
+
+
+async def test_logs_warning_on_counter_rollback_and_large_clock_jump(
+    hass: HomeAssistant, setup_integration, caplog
+):
+    """Board reboots (total_gallons rollback or >=10m clock jump) log WARNING."""
+    coordinator = hass.data[DOMAIN][setup_integration.entry_id]["coordinator"]
+    rolled_back = _sample_data(
+        regen_active=False,
+        total_gallons=495000,  # down from 500000 (-50.00 gal)
+        time_hours=0,
+        time_minutes=0,
+        time_seconds=0,
+        clock_sample_time=datetime(2026, 12, 1, 2, 15, 0, tzinfo=timezone.utc),
+    )
+    FakeClient.next_poll_data = rolled_back
+
+    with caplog.at_level("WARNING", logger="custom_components.chandler_system"):
+        await coordinator.async_refresh()
+
+    assert "Total gallons rolled back" in caplog.text
+    assert "possible valve board reboot" in caplog.text
