@@ -166,6 +166,10 @@ def fast_timeouts(monkeypatch):
     monkeypatch.setattr(
         "custom_components.chandler_system.client.MIN_SESSION_GAP", 0.0
     )
+    from custom_components.chandler_system import client as client_mod
+
+    client_mod._PENDING_RESET_ADDRESSES.clear()
+    client_mod._LAST_DISCONNECT_BY_ADDRESS.clear()
 
 
 @pytest.fixture
@@ -916,3 +920,97 @@ async def test_establish_connection_uses_service_cache_and_single_attempt(client
 
     assert seen["cls"] is BleakClientWithServiceCache
     assert seen["max_attempts"] == 1
+
+
+async def test_peer_drop_on_auth_runs_one_shot_reset_probe_across_clients(
+    fast_timeouts,
+):
+    """Instant peer disconnect on 0xEA queues one bare 'R' probe for next client."""
+    sessions = []
+    attempt = 0
+
+    class RecoverableValve(FakeBleakClient):
+        def __init__(self, *, drop_on_ea: bool, **kwargs):
+            super().__init__(**kwargs)
+            self._drop_on_ea = drop_on_ea
+
+        async def write_gatt_char(self, char, data, response=False):
+            raw = bytes(data)
+            if self._drop_on_ea and raw == bytes([protocol.PACKET_AUTH_REQUEST]):
+                self.written.append(raw)
+
+                async def drop_shortly():
+                    await asyncio.sleep(0.005)
+                    self.is_connected = False
+                    if self._disconnected_cb is not None:
+                        self._disconnected_cb(self)
+
+                asyncio.create_task(drop_shortly())
+                return
+            await super().write_gatt_char(char, data, response=response)
+
+    def make(cb):
+        nonlocal attempt
+        attempt += 1
+        ble = RecoverableValve(
+            drop_on_ea=(attempt == 1),
+            burst_packets=[device_packet({"dwh": 21})],
+            disconnected_cb=cb,
+        )
+        sessions.append(ble)
+        return ble
+
+    first_client = ChandlerClient(
+        ble_device=FakeBLEDevice(),
+        auth_token="8dffdfbd-40cc-4b86-8df8-1d48463b20f1",
+    )
+    second_client = ChandlerClient(
+        ble_device=FakeBLEDevice(),
+        auth_token="8dffdfbd-40cc-4b86-8df8-1d48463b20f1",
+    )
+
+    with _patch_establish(make):
+        with pytest.raises(ChandlerConnectionError, match="closed by peer"):
+            await first_client.async_poll()
+        data = await second_client.async_poll()
+
+    assert len(sessions) == 3
+    # Session 1 dropped right on 0xEA without getting a chance to send 'R'.
+    assert sessions[0].written == [bytes([protocol.PACKET_AUTH_REQUEST])]
+    # Session 2 is the standalone bare 'R' reset probe (no 0xEA).
+    assert sessions[1].written == [bytes([protocol.PACKET_DEVICE_RESET])]
+    # Session 3 performs the normal handshake and succeeds.
+    assert bytes([protocol.PACKET_AUTH_REQUEST]) in sessions[2].written
+    assert data.water_hardness == 21
+
+
+async def test_min_session_gap_shared_across_client_instances(
+    fast_timeouts, monkeypatch
+):
+    """Fresh client instances for the same address still honor MIN_SESSION_GAP."""
+    monkeypatch.setattr(
+        "custom_components.chandler_system.client.MIN_SESSION_GAP", 0.05
+    )
+
+    def make(cb):
+        return FakeBleakClient(
+            burst_packets=[device_packet({"dwh": 11})], disconnected_cb=cb
+        )
+
+    c1 = ChandlerClient(
+        ble_device=FakeBLEDevice(),
+        auth_token="8dffdfbd-40cc-4b86-8df8-1d48463b20f1",
+    )
+    c2 = ChandlerClient(
+        ble_device=FakeBLEDevice(),
+        auth_token="8dffdfbd-40cc-4b86-8df8-1d48463b20f1",
+    )
+
+    loop = asyncio.get_running_loop()
+    with _patch_establish(make):
+        await c1.async_poll()
+        t0 = loop.time()
+        await c2.async_poll()
+        elapsed = loop.time() - t0
+
+    assert elapsed >= 0.04

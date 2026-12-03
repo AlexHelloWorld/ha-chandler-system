@@ -79,6 +79,14 @@ MIN_SESSION_GAP = 3.0
 AUTH_STATE_NOT_AUTHENTICATED = 1
 AUTH_STATE_AUTHENTICATED = 2
 
+# Addresses whose previous handshake ended in a peer disconnect before 'R'
+# could be sent. Shared across client instances so ConfigEntryNotReady retries
+# still run a one-shot pre-auth 'R' reset probe on the next attempt.
+_PENDING_RESET_ADDRESSES: set[str] = set()
+# Per-address monotonic timestamp of the last closed BLE session so rapid
+# reloads or setup retries still observe MIN_SESSION_GAP.
+_LAST_DISCONNECT_BY_ADDRESS: dict[str, float] = {}
+
 
 class ChandlerWriteError(Exception):
     """Raised when a write to the device could not be delivered."""
@@ -550,9 +558,16 @@ class ChandlerClient:
 
     async def _respect_session_gap(self) -> None:
         """Ensure the nRF52840 radio had time to release its previous link."""
-        if self._last_disconnect_monotonic <= 0:
+        if MIN_SESSION_GAP <= 0:
             return
-        elapsed = asyncio.get_running_loop().time() - self._last_disconnect_monotonic
+        addr_key = self._ble_device.address.upper()
+        last_disc = max(
+            self._last_disconnect_monotonic,
+            _LAST_DISCONNECT_BY_ADDRESS.get(addr_key, 0.0),
+        )
+        if last_disc <= 0:
+            return
+        elapsed = asyncio.get_running_loop().time() - last_disc
         remaining = MIN_SESSION_GAP - elapsed
         if remaining > 0:
             _LOGGER.debug("Waiting %.2fs inter-session cooldown", remaining)
@@ -1218,10 +1233,56 @@ class ChandlerClient:
         self._data_buffer.clear()
         self._disconnect_event = asyncio.Event()
 
+    async def _run_reset_probe(self) -> None:
+        """Send a standalone bare 'R' session reset before the next 0xEA.
+
+        Used once after the peer drops the BLE link mid-handshake before 'R'
+        could be delivered, giving the valve a chance to clear a stale slot.
+        """
+        await self._respect_session_gap()
+        if self._abort_event.is_set():
+            raise asyncio.CancelledError("BLE session aborted for shutdown")
+        self._state = ConnectionState.CONNECTING
+        self._reset_session_state()
+
+        _LOGGER.warning(
+            "Previous handshake on %s was dropped by peer before 'R'; "
+            "sending pre-auth 'R' reset probe",
+            self._ble_device.address,
+        )
+        try:
+            self._client = await establish_connection(
+                BleakClientWithServiceCache,
+                self._ble_device,
+                self._ble_device.address,
+                disconnected_callback=self._on_disconnected,
+                max_attempts=1,
+            )
+            if self._abort_event.is_set():
+                raise asyncio.CancelledError("BLE session aborted for shutdown")
+            await self._close_session_shielded(graceful=True)
+        except Exception as err:
+            await self._close_session_shielded(graceful=False)
+            raise ChandlerConnectionError(
+                f"Failed to connect to {self._ble_device.address} "
+                f"for reset probe: {err}"
+            ) from err
+        except BaseException:
+            await self._close_session_shielded(graceful=True)
+            raise
+
     async def _open_session(self, target: DeviceData) -> None:
         """Connect, subscribe, and authenticate for one short-lived session."""
         if self._abort_event.is_set():
             raise asyncio.CancelledError("BLE session aborted for shutdown")
+
+        addr_key = self._ble_device.address.upper()
+        ran_reset_probe = False
+        if addr_key in _PENDING_RESET_ADDRESSES:
+            _PENDING_RESET_ADDRESSES.discard(addr_key)
+            ran_reset_probe = True
+            await self._run_reset_probe()
+
         await self._respect_session_gap()
         if self._abort_event.is_set():
             raise asyncio.CancelledError("BLE session aborted for shutdown")
@@ -1255,7 +1316,16 @@ class ChandlerClient:
 
             if self._disconnect_event.is_set() or not self._client.is_connected:
                 raise ChandlerConnectionError("Link dropped during handshake")
-        except (ChandlerAuthError, ChandlerConnectionError):
+            _PENDING_RESET_ADDRESSES.discard(addr_key)
+        except ChandlerAuthError:
+            await self._close_session_shielded(graceful=True)
+            raise
+        except ChandlerConnectionError:
+            peer_dropped = self._disconnect_event.is_set() or (
+                self._client is not None and not self._client.is_connected
+            )
+            if peer_dropped and not ran_reset_probe:
+                _PENDING_RESET_ADDRESSES.add(addr_key)
             await self._close_session_shielded(graceful=True)
             raise
         except Exception as err:
@@ -1327,7 +1397,9 @@ class ChandlerClient:
             self._state = ConnectionState.DISCONNECTED
             self._data_buffer.clear()
             if had_client:
-                self._last_disconnect_monotonic = asyncio.get_running_loop().time()
+                now_mono = asyncio.get_running_loop().time()
+                self._last_disconnect_monotonic = now_mono
+                _LAST_DISCONNECT_BY_ADDRESS[self._ble_device.address.upper()] = now_mono
 
     async def _close_session_shielded(self, *, graceful: bool = True) -> None:
         """Close the active BLE session even if the caller task is cancelled."""
@@ -1466,6 +1538,11 @@ class ChandlerClient:
 
     async def disconnect(self) -> None:
         """Abort any active poll and release the BLE session cleanly."""
+        if self._session_lock.locked():
+            _LOGGER.info(
+                "Aborting active BLE session to %s for clean 'R' teardown",
+                self._ble_device.address,
+            )
         self._abort_event.set()
         try:
             async with self._session_lock:

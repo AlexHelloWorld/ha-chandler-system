@@ -447,3 +447,78 @@ async def test_logs_warning_on_counter_rollback_and_large_clock_jump(
 
     assert "Total gallons rolled back" in caplog.text
     assert "possible valve board reboot" in caplog.text
+
+
+async def test_setup_defers_first_poll_until_ha_started(
+    hass: HomeAssistant, entry, monkeypatch
+):
+    """During HA startup, defer the initial BLE poll until HA finishes booting."""
+    from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+    from homeassistant.core import CoreState
+
+    FakeClient.instances.clear()
+    monkeypatch.setattr(
+        "custom_components.chandler_system.STARTUP_POLL_DELAY", 0.0
+    )
+    hass.set_state(CoreState.starting)
+    ble_available = False
+
+    def fake_lookup(_hass, _addr, connectable=True):
+        return object() if ble_available else None
+
+    with patch(
+        "custom_components.chandler_system.bluetooth.async_ble_device_from_address",
+        side_effect=fake_lookup,
+    ), patch("custom_components.chandler_system.ChandlerClient", FakeClient):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        assert FakeClient.instances == []
+        coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        assert await coordinator._async_update_data() is None
+        assert FakeClient.instances == []
+
+        ble_available = True
+        hass.set_state(CoreState.running)
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+
+        assert len(FakeClient.instances) == 1
+        assert FakeClient.instances[0].poll_calls == 1
+
+
+def test_all_sensor_device_and_state_classes_are_valid():
+    """Every sensor's state_class must be valid for its device_class in HA."""
+    from homeassistant.components.sensor.const import DEVICE_CLASS_STATE_CLASSES
+
+    for desc in const.SENSOR_DESCRIPTIONS:
+        if desc.device_class is None or desc.state_class is None:
+            continue
+        allowed = DEVICE_CLASS_STATE_CLASSES.get(desc.device_class)
+        assert allowed is not None and desc.state_class in allowed, (
+            f"{desc.key}: state_class={desc.state_class} invalid for "
+            f"device_class={desc.device_class} (allowed={allowed})"
+        )
+
+
+def test_lookup_device_prefers_scoped_api_when_available():
+    """Use async_get_device_by_identifier when HA exposes it, else fall back."""
+    from unittest.mock import MagicMock
+
+    from custom_components.chandler_system import _lookup_device
+
+    sentinel = object()
+    modern_reg = MagicMock()
+    modern_reg.async_get_device_by_identifier.return_value = sentinel
+    assert _lookup_device(modern_reg, (DOMAIN, ADDRESS), "entry-1") is sentinel
+    modern_reg.async_get_device_by_identifier.assert_called_once_with(
+        (DOMAIN, ADDRESS), "entry-1"
+    )
+    modern_reg.async_get_device.assert_not_called()
+
+    legacy_reg = MagicMock(spec=["async_get_device"])
+    legacy_reg.async_get_device.return_value = sentinel
+    assert _lookup_device(legacy_reg, (DOMAIN, ADDRESS), "entry-1") is sentinel
+    legacy_reg.async_get_device.assert_called_once_with(
+        identifiers={(DOMAIN, ADDRESS)}
+    )

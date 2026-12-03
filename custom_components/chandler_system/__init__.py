@@ -8,14 +8,20 @@ from typing import Any
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_ADDRESS, EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.const import (
+    CONF_ADDRESS,
+    EVENT_HOMEASSISTANT_STARTED,
+    EVENT_HOMEASSISTANT_STOP,
+    Platform,
+)
+from homeassistant.core import CALLBACK_TYPE, CoreState, Event, HomeAssistant, callback
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
     HomeAssistantError,
 )
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
@@ -70,9 +76,24 @@ NO_SECONDS_MIN_DRIFT = 90
 # Clock jumps at or above this threshold suggest a full valve board reboot and
 # are logged at WARNING so they remain visible under default HA log settings.
 CLOCK_REBOOT_WARNING_DRIFT = 600  # 10 minutes
+# Settle delay after EVENT_HOMEASSISTANT_STARTED before the first BLE poll so
+# we avoid connecting while Home Assistant and ESPHome proxies are still booting.
+STARTUP_POLL_DELAY = 15.0  # seconds
 
 
-class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
+def _lookup_device(
+    dev_reg: dr.DeviceRegistry,
+    identifier: tuple[str, str],
+    config_entry_id: str | None,
+) -> dr.DeviceEntry | None:
+    """Look up the main device using the scoped HA 2026+ API when available."""
+    by_identifier = getattr(dev_reg, "async_get_device_by_identifier", None)
+    if by_identifier is not None and config_entry_id is not None:
+        return by_identifier(identifier, config_entry_id)
+    return dev_reg.async_get_device(identifiers={identifier})
+
+
+class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData | None]):
     """Coordinator managing short-lived BLE polls and writes for a Chandler valve."""
 
     def __init__(
@@ -86,6 +107,8 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
         active_flow_poll_interval: int = DEFAULT_ACTIVE_FLOW_POLL_INTERVAL,
         auto_sync_clock: bool = DEFAULT_AUTO_SYNC_CLOCK,
         clock_sync_threshold: int = DEFAULT_CLOCK_SYNC_THRESHOLD,
+        config_entry_id: str | None = None,
+        defer_until_started: bool = False,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -101,6 +124,8 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
         self._active_flow_poll_interval = active_flow_poll_interval
         self._auto_sync_clock = auto_sync_clock
         self._clock_sync_threshold = clock_sync_threshold
+        self._config_entry_id = config_entry_id
+        self._startup_ready = not defer_until_started
 
         self._client: ChandlerClient | None = None
         self._closing = False
@@ -248,7 +273,9 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
             return
 
         dev_reg = dr.async_get(self.hass)
-        device = dev_reg.async_get_device(identifiers={(DOMAIN, self._address)})
+        device = _lookup_device(
+            dev_reg, (DOMAIN, self._address), self._config_entry_id
+        )
         if device is None:
             return
 
@@ -266,12 +293,18 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
             dev_reg.async_update_device(device.id, **updates)
         self._last_device_meta = meta
 
-    async def _async_update_data(self) -> DeviceData:
+    async def _async_update_data(self) -> DeviceData | None:
         """Perform one bounded short-lived BLE poll and return fresh data."""
         if self._closing:
             if self.data is not None:
                 return self.data
             raise UpdateFailed("Integration is shutting down")
+        if not self._startup_ready:
+            _LOGGER.debug(
+                "Deferring BLE poll for %s until Home Assistant finishes starting",
+                self._address,
+            )
+            return self.data
         try:
             ble_device = self._get_ble_device()
             client = self._ensure_client(ble_device)
@@ -351,8 +384,13 @@ class ChandlerDataUpdateCoordinator(DataUpdateCoordinator[DeviceData]):
         self._update_device_registry(data)
         self.async_set_updated_data(data)
 
+    def mark_startup_ready(self) -> None:
+        """Allow scheduled BLE polling once Home Assistant startup settles."""
+        self._startup_ready = True
+
     async def async_force_refresh(self) -> None:
         """Reset backoff and trigger an immediate poll."""
+        self._startup_ready = True
         self.update_interval = timedelta(seconds=self._poll_interval)
         await self.async_request_refresh()
 
@@ -380,14 +418,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     address = entry.data[CONF_ADDRESS]
     device_name = entry.data.get(CONF_DEVICE_NAME, DEFAULT_NAME)
     auth_token = entry.data[CONF_AUTH_TOKEN]
+    defer_startup = hass.state is not CoreState.running
 
-    ble_device = bluetooth.async_ble_device_from_address(
-        hass, address, connectable=True
-    )
-    if ble_device is None:
-        raise ConfigEntryNotReady(
-            f"Device {address} not found. Is it powered on and in range?"
+    if not defer_startup:
+        ble_device = bluetooth.async_ble_device_from_address(
+            hass, address, connectable=True
         )
+        if ble_device is None:
+            raise ConfigEntryNotReady(
+                f"Device {address} not found. Is it powered on and in range?"
+            )
 
     options = entry.options
     coordinator = ChandlerDataUpdateCoordinator(
@@ -407,17 +447,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         clock_sync_threshold=int(
             options.get(CONF_CLOCK_SYNC_THRESHOLD, DEFAULT_CLOCK_SYNC_THRESHOLD)
         ),
+        config_entry_id=entry.entry_id,
+        defer_until_started=defer_startup,
     )
+
+    cancel_startup_timer: CALLBACK_TYPE | None = None
+
+    def _cancel_startup_timer() -> None:
+        nonlocal cancel_startup_timer
+        if cancel_startup_timer is not None:
+            cancel_startup_timer()
+            cancel_startup_timer = None
 
     async def _async_handle_stop(_event: Event) -> None:
         """Release any active BLE session with 'R' before HA tears down proxies."""
+        _cancel_startup_timer()
         await coordinator.async_disconnect()
 
+    entry.async_on_unload(_cancel_startup_timer)
     entry.async_on_unload(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_handle_stop)
     )
 
-    await coordinator.async_config_entry_first_refresh()
+    if not defer_startup:
+        await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = {
@@ -433,6 +486,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     async_setup_services(hass)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+
+    if defer_startup:
+
+        async def _async_run_initial_poll(_now: Any) -> None:
+            nonlocal cancel_startup_timer
+            cancel_startup_timer = None
+            coordinator.mark_startup_ready()
+            await coordinator.async_refresh()
+
+        @callback
+        def _async_schedule_initial_poll(_event: Event) -> None:
+            nonlocal cancel_startup_timer
+            if STARTUP_POLL_DELAY <= 0:
+                coordinator.mark_startup_ready()
+                hass.async_create_task(coordinator.async_refresh())
+                return
+            cancel_startup_timer = async_call_later(
+                hass, STARTUP_POLL_DELAY, _async_run_initial_poll
+            )
+
+        _LOGGER.info(
+            "Deferring initial BLE poll for %s until %.0fs after HA startup completes",
+            address,
+            STARTUP_POLL_DELAY,
+        )
+        entry.async_on_unload(
+            hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STARTED, _async_schedule_initial_poll
+            )
+        )
 
     _LOGGER.info("Chandler Water System integration setup complete")
     return True
